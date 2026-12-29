@@ -92,6 +92,8 @@ const struct ipa_data ipa_data_v2_6L = {
 	 * IPA_MEM_v2_6L_V4_MODEM_RT_INDEX_HI / V4_APPS_RT_INDEX_LO.
 	 */
 	.modem_route_count	= 7,
+	/* Matches downstream qcom,modem-cfg-emb-pipe-flt */
+	.modem_cfg_emb_pipe_flt	= true,
 	.endpoint_count		= 9, /* IPA_ENDPOINT_MODEM_AP_RX + 1 */
 	.endpoint_data		= ipa_gsi_endpoint_data_v2,
 	.mem_data		= &ipa_mem_data_v2_6L,

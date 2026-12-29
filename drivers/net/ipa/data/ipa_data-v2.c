@@ -68,6 +68,7 @@ const struct ipa_gsi_endpoint_data ipa_gsi_endpoint_data_v2[] = {
 			.tlv_count	= 8,
 		},
 		.endpoint	= {
+			.filter_support	= true,
 			.config	= {
 				.checksum	= false,
 				.qmap		= true,
@@ -120,6 +121,9 @@ const struct ipa_gsi_endpoint_data ipa_gsi_endpoint_data_v2[] = {
 		.channel_id	= 6,
 		.endpoint_id	= 6,
 		.toward_ipa	= true,
+		.endpoint = {
+			.filter_support	= true,
+		},
 	},
 	[IPA_ENDPOINT_MODEM_COMMAND_TX] = {
 		.ee_id		= GSI_EE_MODEM,

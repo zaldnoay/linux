@@ -944,6 +944,7 @@ static int ipa_probe(struct platform_device *pdev)
 	ipa->power = power;
 	ipa->version = data->version;
 	ipa->modem_route_count = data->modem_route_count;
+	ipa->modem_cfg_emb_pipe_flt = data->modem_cfg_emb_pipe_flt;
 	mutex_init(&ipa->cmd_lock);
 	mutex_init(&ipa->uc_lock);
 	init_completion(&ipa->completion);

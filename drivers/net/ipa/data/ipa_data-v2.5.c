@@ -92,6 +92,7 @@ const struct ipa_data ipa_data_v2_5 = {
 	 * IPA_MEM_v2_5_V4_MODEM_RT_INDEX_HI / V4_APPS_RT_INDEX_LO.
 	 */
 	.modem_route_count	= 7,
+	.modem_cfg_emb_pipe_flt	= false,
 	.endpoint_count		= 9, /* IPA_ENDPOINT_MODEM_AP_RX + 1 */
 	.endpoint_data		= ipa_gsi_endpoint_data_v2,
 	.mem_data		= &ipa_mem_data_v2_5,
