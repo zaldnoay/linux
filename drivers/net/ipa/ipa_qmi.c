@@ -409,15 +409,20 @@ static void ipa_server_filter_notif(struct ipa *ipa, u32 source_pipe,
 		u32 hw_idx[2] = { };
 
 		for (i = 0; i < count; i++) {
+			u32 ip_type;
 			u32 idx;
 
 			if (!(installed & BIT_ULL(i)))
 				continue;
-			if (req->filter_spec_list[i].ip_type ==
-			    IPA_QMI_IP_TYPE_V6)
+			ip_type = req->filter_spec_list[i].ip_type;
+			if (ip_type == IPA_QMI_IP_TYPE_V6) {
 				idx = hw_idx[1]++;
-			else
+			} else if (ip_type == IPA_QMI_IP_TYPE_V4V6) {
 				idx = hw_idx[0]++;
+				hw_idx[1]++;
+			} else {
+				idx = hw_idx[0]++;
+			}
 			notif.filter_index_list[h].filter_handle = h + 1;
 			notif.filter_index_list[h].filter_index = idx;
 			h++;
@@ -457,6 +462,9 @@ static void ipa_server_filter_notif(struct ipa *ipa, u32 source_pipe,
 			 rsp.result, rsp.error);
 }
 
+/* Matches downstream UL_FILTER_RULE_HANDLE_START */
+#define IPA_UL_FILTER_RULE_HANDLE_START	69
+
 static void ipa_server_install_filter_rule(struct qmi_handle *qmi,
 					   struct sockaddr_qrtr *sq,
 					   struct qmi_txn *txn,
@@ -490,9 +498,50 @@ static void ipa_server_install_filter_rule(struct qmi_handle *qmi,
 		return;
 	}
 
+	count = req->filter_spec_list_valid ?
+		min_t(u32, req->filter_spec_list_len, IPA_QMI_MAX_FILTERS) : 0;
 	dev_dbg(ipa->dev,
-		"received install filter rule request (%u specs)\n",
-		req->filter_spec_list_valid ? req->filter_spec_list_len : 0);
+		"received install filter rule request (%u specs)\n", count);
+	for (i = 0; i < count; i++) {
+		const struct ipa_filter_spec *spec = &req->filter_spec_list[i];
+
+		dev_dbg(ipa->dev,
+			"filter spec[%u]: id=%u ip_type=%u action=%u rt_valid=%u rt=%u mux_valid=%u mux=%u\n",
+			i, spec->filter_spec_identifier, spec->ip_type,
+			spec->filter_action,
+			spec->is_routing_table_index_valid,
+			spec->route_table_index,
+			spec->is_mux_id_valid, spec->mux_id);
+	}
+
+	/* When the modem programs its own embedded pipe filter slots
+	 * directly (downstream qcom,modem-cfg-emb-pipe-flt), acknowledge
+	 * the request with opaque rule handles without overwriting SRAM
+	 * ep 4 or sending QMI_IPA_FILTER_INSTALLED_NOTIF (0x24).
+	 */
+	if (ipa->modem_cfg_emb_pipe_flt) {
+		rsp.rsp.result = QMI_RESULT_SUCCESS_V01;
+		rsp.rsp.error = QMI_ERR_NONE_V01;
+		if (count) {
+			rsp.filter_handle_list_valid = 1;
+			rsp.filter_handle_list_len = count;
+			for (i = 0; i < count; i++) {
+				rsp.filter_handle_list[i].filter_spec_identifier =
+					req->filter_spec_list[i].filter_spec_identifier;
+				rsp.filter_handle_list[i].filter_handle =
+					IPA_UL_FILTER_RULE_HANDLE_START + i;
+			}
+		}
+
+		ret = qmi_send_response(qmi, sq, txn,
+					IPA_QMI_INSTALL_FILTER_RULE,
+					IPA_QMI_INSTALL_FILTER_RULE_RSP_SZ,
+					ipa_install_fltr_rule_rsp_ei, &rsp);
+		if (ret)
+			dev_err(ipa->dev,
+				"error %d sending filter rule response\n", ret);
+		return;
+	}
 
 	ret = ipa_table_install_filter_rules(ipa, req, &installed);
 	if (ret) {
@@ -500,9 +549,6 @@ static void ipa_server_install_filter_rule(struct qmi_handle *qmi,
 		rsp.rsp.result = QMI_RESULT_FAILURE_V01;
 		rsp.rsp.error = QMI_ERR_INTERNAL_V01;
 	} else {
-		count = req->filter_spec_list_valid ?
-			req->filter_spec_list_len : 0;
-		count = min_t(u32, count, IPA_QMI_MAX_FILTERS);
 		ndone = hweight64(installed);
 		if (count && !ndone) {
 			/* The modem asked for rules, but none could be installed

@@ -284,12 +284,18 @@ struct ipa_init_modem_driver_rsp {
 
 #define IPA_QMI_MAX_FILTERS		64
 
-/* IP type values used by the v2.x modem.  Note these differ from the
- * published QMI service definition (which has INVALID=0, V4=1, V6=2);
- * the modem sends 0 for IPv4 and 1 for IPv6.
- */
-#define IPA_QMI_IP_TYPE_V4		0
-#define IPA_QMI_IP_TYPE_V6		1
+/* Standard QMI IPA IP type values (ipa_qmi_service_v01.h). */
+#define IPA_QMI_IP_TYPE_INVALID		0
+#define IPA_QMI_IP_TYPE_V4		1
+#define IPA_QMI_IP_TYPE_V6		2
+#define IPA_QMI_IP_TYPE_V4V6		3
+
+/* Standard QMI IPA filter action values (ipa_qmi_service_v01.h). */
+#define IPA_QMI_FILTER_ACTION_INVALID	0
+#define IPA_QMI_FILTER_ACTION_SRC_NAT	1
+#define IPA_QMI_FILTER_ACTION_DST_NAT	2
+#define IPA_QMI_FILTER_ACTION_ROUTING	3
+#define IPA_QMI_FILTER_ACTION_EXCEPTION	4
 
 struct ipa_ipfltr_range_eq_16 {
 	u8 offset;

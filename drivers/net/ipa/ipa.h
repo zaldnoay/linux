@@ -59,6 +59,7 @@ struct ipa_smp2p;
  * @route_count:	Total number of entries in a routing table
  * @modem_route_count:	Number of modem entries in a routing table
  * @filter_count:	Maximum number of endpoint entries in a filter table
+ * @modem_cfg_emb_pipe_flt: True if modem programs embedded pipe filters directly
  * @interrupt:		IPA Interrupt information
  * @uc_powered:		true if power is active by proxy for microcontroller
  * @uc_loaded:		true after microcontroller has reported it's ready
@@ -136,6 +137,7 @@ struct ipa {
 	u32 route_count;
 	u32 modem_route_count;
 	u32 filter_count;
+	bool modem_cfg_emb_pipe_flt;
 
 	struct ipa_interrupt *interrupt;
 	struct mutex uc_lock;	/* Serializes uc_loaded/uc_powered transitions */

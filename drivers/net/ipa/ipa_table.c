@@ -994,6 +994,29 @@ static u8 *ipa_flt_eq_meq32(u8 *ptr,
 	return ipa_rule_pad(ptr);
 }
 
+/* Map QMI filter action values (ipa_qmi_service_v01.h) to IPA v2.x
+ * hardware rule header action values (msm_ipa.h enum ipa_flt_action).
+ */
+#define IPA_V2_FLT_ACTION_ROUTING	0
+#define IPA_V2_FLT_ACTION_SRC_NAT	1
+#define IPA_V2_FLT_ACTION_DST_NAT	2
+#define IPA_V2_FLT_ACTION_EXCEPTION	3
+
+static u32 ipa_flt_action_qmi_to_hw(u32 action)
+{
+	switch (action) {
+	case IPA_QMI_FILTER_ACTION_SRC_NAT:
+		return IPA_V2_FLT_ACTION_SRC_NAT;
+	case IPA_QMI_FILTER_ACTION_DST_NAT:
+		return IPA_V2_FLT_ACTION_DST_NAT;
+	case IPA_QMI_FILTER_ACTION_ROUTING:
+		return IPA_V2_FLT_ACTION_ROUTING;
+	case IPA_QMI_FILTER_ACTION_EXCEPTION:
+	default:
+		return IPA_V2_FLT_ACTION_EXCEPTION;
+	}
+}
+
 /* Write the body of a filter rule, in the order the hardware expects */
 static u8 *ipa_flt_rule_write(u8 *buf, const struct ipa_filter_spec *spec,
 			      bool retain_hdr)
@@ -1005,7 +1028,7 @@ static u8 *ipa_flt_rule_write(u8 *buf, const struct ipa_filter_spec *spec,
 	u32 i;
 
 	hdr = rule->rule_eq_bitmap;
-	hdr |= (spec->filter_action & 0x1f) << 16;
+	hdr |= (ipa_flt_action_qmi_to_hw(spec->filter_action) & 0x1f) << 16;
 	hdr |= (spec->route_table_index & 0x1f) << 21;
 	if (retain_hdr)
 		hdr |= BIT(26);
@@ -1242,6 +1265,10 @@ int ipa_table_install_filter_rules(struct ipa *ipa,
 		} else if (ip_type == IPA_QMI_IP_TYPE_V6) {
 			count[1]++;
 			installed_mask |= BIT_ULL(i);
+		} else if (ip_type == IPA_QMI_IP_TYPE_V4V6) {
+			count[0]++;
+			count[1]++;
+			installed_mask |= BIT_ULL(i);
 		}
 	}
 
@@ -1303,7 +1330,8 @@ int ipa_table_install_filter_rules(struct ipa *ipa,
 			    spec->route_table_index >= ipa->modem_route_count)
 				continue;
 			if (spec->ip_type != (i ? IPA_QMI_IP_TYPE_V6
-						: IPA_QMI_IP_TYPE_V4))
+						: IPA_QMI_IP_TYPE_V4) &&
+			    spec->ip_type != IPA_QMI_IP_TYPE_V4V6)
 				continue;
 			ptr = ipa_flt_rule_write(ptr, spec, true);
 		}
