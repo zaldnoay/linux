@@ -227,7 +227,7 @@ bool ipa_cmd_table_init_valid(struct ipa *ipa, const struct ipa_mem *mem,
 	struct device *dev = ipa->dev;
 	u32 size;
 
-	size = route ? ipa->route_count : ipa->filter_count + 1;
+	size = route ? ipa->route_count : ipa_table_filter_entries(ipa);
 	size *= IPA_TABLE_ENTRY_SIZE(ipa->version);
 
 	/* Size must fit in the immediate command field that holds it */

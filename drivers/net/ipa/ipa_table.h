@@ -18,6 +18,14 @@ struct ipa_install_fltr_rule_req;
 	(IPA_IS_64BIT(version) ? sizeof(__le64) : sizeof(__le32))
 
 /**
+ * ipa_table_filter_entries() - Return total slots in a filter table
+ * @ipa:	IPA pointer
+ *
+ * Return:	Total filter table entries, including header slots
+ */
+u32 ipa_table_filter_entries(struct ipa *ipa);
+
+/**
  * ipa_filtered_valid() - Validate a filter table endpoint bitmap
  * @ipa:	IPA pointer
  * @filtered:	Filter table endpoint bitmap to check

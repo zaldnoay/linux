@@ -47,12 +47,6 @@ struct ipa_smp2p;
  *				by IP version
  * @modem_flt_rule_size:	Sizes (bytes) of the filter rule sets, indexed
  *				by IP version
- * @dl_flt_rule_virt:	Virtual address of the match-all rule for the
- *			modem's TX pipe
- * @dl_flt_rule_addr:	DMA address of the match-all rule for the modem's
- *			TX pipe
- * @dl_flt_rule_size:	Size (bytes) of the match-all rule for the modem's
- *			TX pipe
  * @wan_route_rule_addr:	DMA address of the route rule that delivers
  *				downlink traffic to the AP WAN pipe
  * @wan_route_rule_virt:	Virtual address of the route rule that delivers
@@ -68,7 +62,7 @@ struct ipa_smp2p;
  * @ap_route_rule_virt:	Virtual address of the AP's match-all route rule
  * @route_count:	Total number of entries in a routing table
  * @modem_route_count:	Number of modem entries in a routing table
- * @filter_count:	Maximum number of entries in a filter table
+ * @filter_count:	Maximum number of endpoint entries in a filter table
  * @interrupt:		IPA Interrupt information
  * @uc_powered:		true if power is active by proxy for microcontroller
  * @uc_loaded:		true after microcontroller has reported it's ready
@@ -136,10 +130,6 @@ struct ipa {
 	void *modem_flt_rule_virt[2];
 	dma_addr_t modem_flt_rule_addr[2];
 	size_t modem_flt_rule_size[2];
-	/* Match-all rule set for the modem's TX (downlink to AP) pipe */
-	void *dl_flt_rule_virt;
-	dma_addr_t dl_flt_rule_addr;
-	size_t dl_flt_rule_size;
 	dma_addr_t wan_route_rule_addr;
 	void *wan_route_rule_virt;
 	/* QMAP header template table used by the WAN route (IPA v2.x);
