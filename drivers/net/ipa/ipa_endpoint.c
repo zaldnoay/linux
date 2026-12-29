@@ -1947,6 +1947,30 @@ static void ipa_endpoint_reset(struct ipa_endpoint *endpoint)
 			ret, endpoint->channel_id, endpoint->endpoint_id);
 }
 
+/* Program the default route table index for non-DMA AP TX endpoints
+ * on IPA v2.x, keeping unmatched uplink traffic in the AP route range.
+ */
+static void ipa_endpoint_init_route(struct ipa_endpoint *endpoint)
+{
+	u32 endpoint_id = endpoint->endpoint_id;
+	struct ipa *ipa = endpoint->ipa;
+	const struct reg *reg;
+	u32 val;
+
+	if (ipa->version > IPA_VERSION_2_6L ||
+	    !endpoint->toward_ipa || endpoint->config.dma_mode)
+		return;
+
+	reg = ipa_reg(ipa, ENDP_INIT_ROUTE);
+	if (!reg ||
+	    WARN_ON(ipa->modem_route_count >
+		    reg_field_max(reg, ROUTE_TABLE_INDEX)))
+		return;
+
+	val = reg_encode(reg, ROUTE_TABLE_INDEX, ipa->modem_route_count);
+	iowrite32(val, ipa->reg_virt + reg_n_offset(reg, endpoint_id));
+}
+
 static void ipa_endpoint_program(struct ipa_endpoint *endpoint)
 {
 	if (endpoint->toward_ipa) {
@@ -1970,6 +1994,7 @@ static void ipa_endpoint_program(struct ipa_endpoint *endpoint)
 	ipa_endpoint_init_hdr_metadata_mask(endpoint);
 	ipa_endpoint_init_mode(endpoint);
 	ipa_endpoint_init_aggr(endpoint);
+	ipa_endpoint_init_route(endpoint);
 	if (!endpoint->toward_ipa) {
 		if (endpoint->config.rx.holb_drop)
 			ipa_endpoint_init_hol_block_enable(endpoint, 0);
@@ -2405,10 +2430,6 @@ int ipa_endpoint_init(struct ipa *ipa, u32 count,
 		if (data->ee_id == GSI_EE_MODEM && data->toward_ipa)
 			ipa->modem_tx_count++;
 	}
-
-	/* IPA v2.x uses a fixed filter map */
-	if (ipa->version <= IPA_VERSION_2_6L)
-		filtered = 0x1fffff;
 
 	/* Make sure the set of filtered endpoints is valid */
 	if (!ipa_filtered_valid(ipa, filtered)) {
