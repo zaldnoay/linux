@@ -25,9 +25,8 @@
 #include "ipa_table.h"
 #include "ipa_version.h"
 
-static int ipa_ap_route_setup(struct ipa *ipa);
 static void ipa_table_init_add(struct ipa_trans *trans, bool filter, bool ipv6);
-static int ipa_v2_wan_route_setup(struct ipa *ipa);
+static u32 ipa_filter_slot(struct ipa *ipa, u32 endpoint_id);
 
 /* IPA v2.x uses a fixed full-width filter table layout: word 0 holds the
  * bitmap with bit 0 (the global filter slot) set, word 1 is the global
@@ -293,6 +292,61 @@ ipa_filter_reset_table(struct ipa *ipa, bool hashed, bool ipv6, bool modem)
 	u32 used = 0;
 	int ret;
 
+	if (ipa_table_filter_fixed_layout(ipa) && modem) {
+		u32 ep = 0;
+
+		/* Coalesce contiguous non-AP pipe slots (undefined or
+		 * GSI_EE_MODEM) into minimal DMA_SHARED_MEM ops; never
+		 * touch word 0 (bitmap), word 1 (global slot), or AP
+		 * slots.  Short-circuit ep >= ipa->endpoint_count before
+		 * test_bit(ep, ipa->defined).
+		 */
+		while (ep < ipa->filter_count) {
+			u32 start;
+
+			if (ep < ipa->endpoint_count &&
+			    test_bit(ep, ipa->defined) &&
+			    ipa->endpoint[ep].ee_id != GSI_EE_MODEM) {
+				ep++;
+				continue;
+			}
+			start = ep;
+			while (++ep < ipa->filter_count &&
+			       (ep >= ipa->endpoint_count ||
+				!test_bit(ep, ipa->defined) ||
+				ipa->endpoint[ep].ee_id == GSI_EE_MODEM))
+				;
+
+			if (!trans) {
+				trans = ipa_cmd_trans_alloc(ipa, tre_max);
+				if (!trans) {
+					dev_err(ipa->dev,
+						"no transaction for modem filter reset\n");
+					return -EBUSY;
+				}
+				used = 0;
+			}
+
+			ipa_table_reset_add(trans, true, hashed, ipv6,
+					    start, ep - start);
+
+			if (++used == tre_max) {
+				ret = ipa_trans_commit_wait(trans);
+				if (ret)
+					return ret;
+				trans = NULL;
+			}
+		}
+
+		if (trans) {
+			ret = ipa_trans_commit_wait(trans);
+			if (ret)
+				return ret;
+		}
+
+		return 0;
+	}
+
 	/* A transaction can hold at most trans_tre_max commands, which can
 	 * be fewer than the number of filtered endpoints, so reset the
 	 * table in batches of that size.
@@ -300,9 +354,11 @@ ipa_filter_reset_table(struct ipa *ipa, bool hashed, bool ipv6, bool modem)
 	while (ep_mask) {
 		u32 endpoint_id = __ffs(ep_mask);
 
-		ep_mask ^= BIT(endpoint_id);
+		ep_mask ^= BIT_ULL(endpoint_id);
 
-		if (ipa->endpoint[endpoint_id].ee_id != ee_id)
+		if (endpoint_id >= ipa->endpoint_count ||
+		    !test_bit(endpoint_id, ipa->defined) ||
+		    ipa->endpoint[endpoint_id].ee_id != ee_id)
 			continue;
 
 		if (!trans) {
@@ -396,11 +452,86 @@ static int ipa_route_reset(struct ipa *ipa, bool modem)
 	return ipa_trans_commit_wait(trans);
 }
 
+static void ipa_v2_modem_flt_rules_free(struct ipa *ipa)
+{
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(ipa->modem_flt_rule_virt); i++) {
+		if (!ipa->modem_flt_rule_virt[i])
+			continue;
+		dma_free_coherent(ipa->dev, ipa->modem_flt_rule_size[i],
+				  ipa->modem_flt_rule_virt[i],
+				  ipa->modem_flt_rule_addr[i]);
+		ipa->modem_flt_rule_virt[i] = NULL;
+		ipa->modem_flt_rule_addr[i] = 0;
+		ipa->modem_flt_rule_size[i] = 0;
+	}
+}
+
+/* Restore the AP->modem TX filter slot to the AP match-all rule after a
+ * modem SSR, leaving the bitmap, global slot, and modem slots untouched.
+ * Only free stale modem_flt_rule_* buffers once the commit succeeds.
+ */
+static void ipa_v2_ul_filter_reset(struct ipa *ipa)
+{
+	struct ipa_endpoint *ul_endpoint;
+	const struct ipa_mem *mem_v4;
+	const struct ipa_mem *mem_v6;
+	struct ipa_trans *trans;
+	u32 ul_slot;
+	int ret;
+
+	if (!ipa->filter_table_virt || !ipa->filter_table_virt_v6 ||
+	    !ipa->ap_filter_rule_addr)
+		return;
+
+	ul_endpoint = ipa->name_map[IPA_ENDPOINT_AP_MODEM_TX];
+	if (!ul_endpoint)
+		return;
+
+	ul_slot = ipa_filter_slot(ipa, ul_endpoint->endpoint_id);
+	if (ul_slot >= ipa_table_filter_entries(ipa))
+		return;
+
+	mem_v4 = ipa_mem_find(ipa, IPA_MEM_V4_FILTER);
+	mem_v6 = ipa_mem_find(ipa, IPA_MEM_V6_FILTER);
+	if (!mem_v4 || !mem_v6)
+		return;
+
+	trans = ipa_cmd_trans_alloc(ipa, 2);
+	if (!trans) {
+		dev_err(ipa->dev, "no transaction for v2.x UL filter reset\n");
+		return;
+	}
+
+	((__le32 *)ipa->filter_table_virt)[ul_slot] =
+		cpu_to_le32((u32)ipa->ap_filter_rule_addr);
+	ipa_cmd_dma_shared_mem_add(trans,
+				   mem_v4->offset + ul_slot * sizeof(u32),
+				   sizeof(u32),
+				   ipa->filter_table_addr +
+				   ul_slot * sizeof(u32), true);
+
+	((__le32 *)ipa->filter_table_virt_v6)[ul_slot] =
+		cpu_to_le32((u32)ipa->ap_filter_rule_addr);
+	ipa_cmd_dma_shared_mem_add(trans,
+				   mem_v6->offset + ul_slot * sizeof(u32),
+				   sizeof(u32),
+				   ipa->filter_table_addr_v6 +
+				   ul_slot * sizeof(u32), true);
+
+	ret = ipa_trans_commit_wait(trans);
+	if (ret)
+		dev_err(ipa->dev,
+			"error %d restoring v2.x UL filter slot\n", ret);
+	else
+		ipa_v2_modem_flt_rules_free(ipa);
+}
+
 void ipa_table_reset(struct ipa *ipa, bool modem)
 {
 	struct device *dev = ipa->dev;
 	const char *ee_name;
-	struct ipa_trans *trans;
 	int ret;
 
 	mutex_lock(&ipa->cmd_lock);
@@ -418,43 +549,13 @@ void ipa_table_reset(struct ipa *ipa, bool modem)
 		dev_err(dev, "error %d resetting route table for %s\n",
 				ret, ee_name);
 
-	/* On IPA v2.x the reset above cleared the AP-owned default route
-	 * entries, and setup_complete stays true across an SSR, so restore
-	 * the defaults here; the modem owns its own filter pipe slots.
+	/* On IPA v2.x modem SSR, restore only the AP uplink filter slot
+	 * to ap_filter_rule_addr and drop stale modem rule buffers.
+	 * Modem pipe slots were zeroed above and AP route entries were
+	 * never touched.
 	 */
-	if (ipa->version <= IPA_VERSION_2_6L) {
-		ret = ipa_v2_wan_route_setup(ipa);
-		if (ret)
-			dev_err(dev, "error %d restoring v2.x WAN route\n",
-				ret);
-
-		/* ipa_v2_wan_route_setup() only updates the DRAM shadow
-		 * route table; reload the filter shadow tables as before.
-		 * (The route tables are reloaded below.)
-		 */
-		if (ipa->filter_table_virt && ipa->filter_table_virt_v6) {
-			trans = ipa_cmd_trans_alloc(ipa, 6);
-			if (!trans) {
-				dev_err(dev,
-					"no transaction for v2.x filter restore\n");
-				ret = -EBUSY;
-			} else {
-				ipa_table_init_add(trans, true, false);
-				ipa_table_init_add(trans, true, true);
-
-				ret = ipa_trans_commit_wait(trans);
-				if (ret)
-					dev_err(dev,
-						"error %d restoring v2.x filter table\n",
-						ret);
-			}
-		}
-
-		ret = ipa_ap_route_setup(ipa);
-		if (ret)
-			dev_err(dev, "error %d restoring v2.x route defaults\n",
-				ret);
-	}
+	if (modem && ipa_table_filter_fixed_layout(ipa))
+		ipa_v2_ul_filter_reset(ipa);
 
 	mutex_unlock(&ipa->cmd_lock);
 }
@@ -576,14 +677,6 @@ static void ipa_table_init_add(struct ipa_trans *trans, bool filter, bool ipv6)
 int ipa_table_setup(struct ipa *ipa)
 {
 	struct ipa_trans *trans;
-	int ret;
-
-	/* Ensure the default WAN route rule (table 8 -> AP WAN consumer)
-	 * is allocated and populated before programming the route tables.
-	 */
-	ret = ipa_v2_wan_route_setup(ipa);
-	if (ret)
-		return ret;
 
 	/* We will need at most 8 TREs:
 	 * - IPv4:
@@ -609,17 +702,7 @@ int ipa_table_setup(struct ipa *ipa)
 	ipa_table_init_add(trans, true, false);
 	ipa_table_init_add(trans, true, true);
 
-	ret = ipa_trans_commit_wait(trans);
-	if (ret)
-		return ret;
-
-	if (ipa->version <= IPA_VERSION_2_6L) {
-		ret = ipa_ap_route_setup(ipa);
-		if (ret)
-			return ret;
-	}
-
-	return 0;
+	return ipa_trans_commit_wait(trans);
 }
 
 /**
@@ -881,78 +964,7 @@ static void *ipa_table_write(enum ipa_version version, void *virt, u64 value)
 }
 
 #define IPA_AP_RULE_SIZE		(sizeof(__le32) * 5)
-/* Route table entry the AP uses for modem -> AP (WAN) downlink traffic */
-#define IPA_V2_WAN_RT			8
 #define IPA_AP_FILTER_RULE_SIZE		20
-#define IPA_V2_ENDP_INIT_ROUTE_OFFSET	0x370
-
-/* Install the match-all route used by the AP->modem TX endpoint.  The
- * route table is split between the modem (low) and the AP (high)
- * entries at ipa->modem_route_count; the hardware hashes packets into
- * the AP's range, so every entry there must refer to a rule.
- */
-static int ipa_ap_route_setup(struct ipa *ipa)
-{
-	const struct ipa_mem *mem;
-	struct ipa_trans *trans;
-	u32 endpoint_id;
-	u32 first;
-	u32 count;
-	u32 offset;
-	u32 i;
-	int ret;
-
-	if (ipa->version > IPA_VERSION_2_6L)
-		return 0;
-
-	if (!ipa->route_table_virt || !ipa->ap_route_rule_virt)
-		return 0;
-
-	first = ipa->modem_route_count;
-	count = ipa->route_count - first;
-	if (!count)
-		return 0;
-
-	/* v2.x hashes every packet over the whole route table, so the
-	 * modem's range must also resolve to a valid rule: fill the
-	 * entire table with the match-all rule.  The modem later
-	 * overwrites its own entries with its per-flow rules.
-	 */
-	for (i = 0; i < ipa->route_count; i++)
-		((__le32 *)ipa->route_table_virt)[i] =
-			cpu_to_le32((u32)ipa->ap_route_rule_addr);
-
-	/* The WAN downlink entry points at the AP WAN consumer rule */
-	if (ipa->wan_route_rule_virt)
-		((__le32 *)ipa->route_table_virt)[IPA_V2_WAN_RT] =
-			cpu_to_le32((u32)ipa->wan_route_rule_addr);
-
-	trans = ipa_cmd_trans_alloc(ipa, 2);
-	if (!trans) {
-		dev_err(ipa->dev, "no transaction for AP route table\n");
-		return -EBUSY;
-	}
-
-	mem = ipa_mem_find(ipa, IPA_MEM_V4_ROUTE);
-	ipa_cmd_table_init_add(trans, IPA_CMD_IP_V4_ROUTING_INIT,
-			       mem->size, mem->offset,
-			       ipa->route_table_addr, 0, 0, 0);
-
-	mem = ipa_mem_find(ipa, IPA_MEM_V6_ROUTE);
-	ipa_cmd_table_init_add(trans, IPA_CMD_IP_V6_ROUTING_INIT,
-			       mem->size, mem->offset,
-			       ipa->route_table_addr, 0, 0, 0);
-
-	ret = ipa_trans_commit_wait(trans);
-	if (ret)
-		return ret;
-
-	endpoint_id = ipa->name_map[IPA_ENDPOINT_AP_MODEM_TX]->endpoint_id;
-	offset = IPA_V2_ENDP_INIT_ROUTE_OFFSET + endpoint_id * sizeof(u32);
-	iowrite32(first, ipa->reg_virt + offset);
-
-	return 0;
-}
 
 /* === Legacy IPA v2.x filter rule installation ===
  *
@@ -1127,97 +1139,6 @@ static u32 ipa_filter_slot(struct ipa *ipa, u32 endpoint_id)
 	return 1 + hweight64(below);
 }
 
-/* Allocate and install the default WAN downlink route rule.
- *
- * The modem owns filter slots ep 6..10 (including its TX pipe ep 6)
- * and routes downlink data traffic toward the AP via route table entry
- * IPA_V2_WAN_RT (8).  Do not program ep 6 filter rules from the AP, or
- * modem control traffic such as ICMPv6 Router Advertisements gets
- * hijacked to the AP.
- */
-static int ipa_v2_wan_route_setup(struct ipa *ipa)
-{
-	struct ipa_endpoint *rx_endpoint;
-	u8 *rule;
-
-	if (ipa->version > IPA_VERSION_2_6L)
-		return 0;
-
-	rx_endpoint = ipa->name_map[IPA_ENDPOINT_AP_MODEM_RX];
-	if (!rx_endpoint || !ipa->route_table_virt)
-		return 0;	/* Nothing to do (or not IPA v2.x) */
-
-	if (!ipa->wan_route_rule_virt) {
-		rule = dma_alloc_coherent(ipa->dev, IPA_V2_ROUTE_RULE_SIZE,
-					  &ipa->wan_route_rule_addr,
-					  GFP_KERNEL);
-		if (!rule)
-			return -ENOMEM;
-		memset(rule, 0, IPA_V2_ROUTE_RULE_SIZE);
-		ipa->wan_route_rule_virt = rule;
-		rule = ipa_rt_rule_write_match_all(rule,
-						   rx_endpoint->endpoint_id);
-		put_unaligned_le32(0, rule);
-	}
-
-	/* Downlink packets routed via table 8 go to the AP WAN consumer */
-	((__le32 *)ipa->route_table_virt)[IPA_V2_WAN_RT] =
-		cpu_to_le32((u32)ipa->wan_route_rule_addr);
-
-	return 0;
-}
-
-/* Build the system QMAP header table.
- *
- * The WAN route toward the AP uses a header handle: a 4-byte QMAP
- * header template with the mux id.  IPA v2.x keeps the table in
- * DRAM, so it is armed with IPA_CMD_HDR_INIT_SYSTEM.  The route rule
- * references the header table entry directly; no header processing
- * context is used.
- */
-
-static int ipa_hdr_table_setup(struct ipa *ipa, struct ipa_trans *trans)
-{
-	/* The table is allocated once and armed by the command below.
-	 * A commit failure leaves it allocated but unarmed - hardware may
-	 * or may not have received the command, and the buffer must not
-	 * be freed - so a later call re-issues the command with the same
-	 * buffer.
-	 */
-	if (ipa->hdr_table_virt && ipa->hdr_table_armed)
-		return 0;
-
-	if (!ipa->hdr_table_virt) {
-		/* On v2.x reuse the system header table allocated in
-		 * ipa_mem_config() (already zeroed, same template)
-		 * instead of allocating a second pinned buffer.
-		 */
-		if (ipa->version <= IPA_VERSION_2_6L &&
-		    ipa->system_hdr_virt) {
-			ipa->hdr_table_virt = ipa->system_hdr_virt;
-			ipa->hdr_table_addr = ipa->system_hdr_addr;
-			ipa->hdr_table_size = ipa->system_hdr_size;
-		} else {
-			ipa->hdr_table_virt = dma_alloc_coherent(ipa->dev,
-					PAGE_SIZE, &ipa->hdr_table_addr,
-					GFP_KERNEL);
-			if (!ipa->hdr_table_virt)
-				return -ENOMEM;
-			ipa->hdr_table_size = PAGE_SIZE;
-			/* QMAP header template: flags, mux_id, pkt_len
-			 * (filled by IPA).  The mux ID must match the
-			 * rmnet link's mux ID; the zeroed table gives
-			 * the default mux ID 0.
-			 */
-			memset(ipa->hdr_table_virt, 0, ipa->hdr_table_size);
-		}
-	}
-
-	ipa_cmd_hdr_init_system_add(trans, ipa->hdr_table_addr);
-
-	return 0;
-}
-
 /* Install the filter rules sent by the modem for the AP's uplink pipe.
  * The modem owns filter slots ep 6..10 directly, so never overwrite
  * the modem's TX pipe from the AP.
@@ -1231,17 +1152,13 @@ int ipa_table_install_filter_rules(struct ipa *ipa,
 	const struct ipa_mem *mem;
 	struct ipa_endpoint *ul_endpoint;
 	struct ipa_trans *trans;
-	dma_addr_t wan_route_addr;
-	void *wan_route_virt;
 	void *old_virt[2] = { };
 	dma_addr_t old_addr[2] = { };
 	u32 old_size[2] = { };
 	u32 count[2] = { };
 	bool any_mux = false;
 	u32 ul_slot;
-	u32 wan_rt;
 	u32 nspecs;
-	u64 rt_mask;
 	u64 installed_mask = 0;
 	u32 i;
 	u32 j;
@@ -1253,8 +1170,7 @@ int ipa_table_install_filter_rules(struct ipa *ipa,
 	}
 
 	if (ipa->version > IPA_VERSION_2_6L ||
-	    !ipa->filter_table_virt || !ipa->filter_table_virt_v6 ||
-	    !ipa->route_table_virt)
+	    !ipa->filter_table_virt || !ipa->filter_table_virt_v6)
 		return -EOPNOTSUPP;
 	if (!ipa->name_map[IPA_ENDPOINT_AP_COMMAND_TX])
 		return -ENODEV;
@@ -1282,7 +1198,6 @@ int ipa_table_install_filter_rules(struct ipa *ipa,
 		goto out_power_put;
 	}
 	ul_slot = ipa_filter_slot(ipa, ul_endpoint->endpoint_id);
-	wan_rt = IPA_V2_WAN_RT;
 
 	if (ul_slot >= ipa_table_filter_entries(ipa)) {
 		ret = -EINVAL;
@@ -1367,34 +1282,6 @@ int ipa_table_install_filter_rules(struct ipa *ipa,
 		memset(ipa->modem_flt_rule_virt[i], 0, size);
 	}
 
-	if (!ipa->wan_route_rule_virt) {
-		u8 *ptr;
-
-		wan_route_virt = dma_alloc_coherent(ipa->dev,
-						    IPA_V2_ROUTE_RULE_SIZE,
-						    &wan_route_addr, GFP_KERNEL);
-		if (!wan_route_virt) {
-			ret = -ENOMEM;
-			goto err_free;
-		}
-		memset(wan_route_virt, 0, IPA_V2_ROUTE_RULE_SIZE);
-		/* Stock uses a plain header-table entry for the WAN route
-		 * (hdr_offset into the system header table), not a header
-		 * processing context; follow it.  Target the AP WAN
-		 * consumer endpoint, not a hardcoded pipe number.
-		 */
-		{
-			struct ipa_endpoint *rx_endpoint =
-				ipa->name_map[IPA_ENDPOINT_AP_MODEM_RX];
-			u32 rx_id = rx_endpoint ? rx_endpoint->endpoint_id : 5;
-
-			ptr = ipa_rt_rule_write_match_all(wan_route_virt, rx_id);
-		}
-		put_unaligned_le32(0, ptr);
-		ipa->wan_route_rule_virt = wan_route_virt;
-		ipa->wan_route_rule_addr = wan_route_addr;
-	}
-
 	/* Uplink rule sets: the modem's rules plus a catch-all that keeps
 	 * normal traffic on its original route table.  Use the modem
 	 * route count (the first AP-owned entry), not a hardcoded index
@@ -1425,16 +1312,10 @@ int ipa_table_install_filter_rules(struct ipa *ipa,
 		put_unaligned_le32(0, ptr);
 	}
 
-	trans = ipa_cmd_trans_alloc(ipa, 8);
+	trans = ipa_cmd_trans_alloc(ipa, 2);
 	if (!trans) {
 		dev_err(ipa->dev, "no transaction for filter table update\n");
 		ret = -EBUSY;
-		goto err_free;
-	}
-
-	ret = ipa_hdr_table_setup(ipa, trans);
-	if (ret) {
-		ipa_trans_free(trans);
 		goto err_free;
 	}
 
@@ -1476,55 +1357,11 @@ int ipa_table_install_filter_rules(struct ipa *ipa,
 		goto out_power_put;
 	}
 
-	/* The header table arming command was delivered */
-	ipa->hdr_table_armed = true;
-
 	/* Free the replaced rule buffers now that the commit succeeded. */
 	for (i = 0; i < 2; i++) {
 		if (count[i] && old_virt[i])
 			dma_free_coherent(ipa->dev, old_size[i], old_virt[i],
 					  old_addr[i]);
-	}
-
-	/* Point the WAN route entry at the WAN route rule.  The other
-	 * modem entries keep whatever the modem installed.
-	 */
-	rt_mask = BIT(wan_rt);
-	while (rt_mask) {
-		u32 batch[4];
-		u32 n = 0;
-		u32 rt;
-
-		while (rt_mask && n < ARRAY_SIZE(batch)) {
-			rt = __ffs(rt_mask);
-			rt_mask &= ~BIT(rt);
-			batch[n++] = rt;
-		}
-		trans = ipa_cmd_trans_alloc(ipa, 2 * n);
-		if (!trans) {
-			dev_err(ipa->dev,
-				"no transaction for route table update\n");
-			ret = -EBUSY;
-			goto out_power_put;
-		}
-		for (i = 0; i < n; i++) {
-			rt = batch[i];
-			((__le32 *)ipa->route_table_virt)[rt] =
-				cpu_to_le32((u32)ipa->wan_route_rule_addr);
-			mem = ipa_mem_find(ipa, IPA_MEM_V4_ROUTE);
-			ipa_cmd_dma_shared_mem_add(trans,
-						   mem->offset + rt * sizeof(u32), sizeof(u32),
-						   ipa->route_table_addr + rt * sizeof(u32),
-						   true);
-			mem = ipa_mem_find(ipa, IPA_MEM_V6_ROUTE);
-			ipa_cmd_dma_shared_mem_add(trans,
-						   mem->offset + rt * sizeof(u32), sizeof(u32),
-						   ipa->route_table_addr + rt * sizeof(u32),
-						   true);
-		}
-		ret = ipa_trans_commit_wait(trans);
-		if (ret)
-			goto out_power_put;
 	}
 
 	ret = 0;
@@ -1562,12 +1399,14 @@ int ipa_table_init(struct ipa *ipa)
 	dma_addr_t filter_rule_addr;
 	dma_addr_t route_addr;
 	dma_addr_t rule_addr;
+	dma_addr_t wan_route_addr = 0;
 	void *virt;
 	void *filter_virt;
 	void *filter_virt_v6;
 	void *filter_rule_virt;
 	void *route_virt;
 	void *rule_virt;
+	void *wan_route_virt = NULL;
 	dma_addr_t filter_addr_v6;
 	size_t size;
 	size_t filter_size;
@@ -1575,6 +1414,7 @@ int ipa_table_init(struct ipa *ipa)
 	u32 count;
 	u32 i;
 	u32 val;
+	int ret;
 
 	ipa_table_validate_build();
 
@@ -1620,28 +1460,23 @@ int ipa_table_init(struct ipa *ipa)
 
 	/* IPA v2.x route tables are installed from system memory.  Keep a
 	 * separate route table buffer so filter and route entries cannot
-	 * overlap, and so the route table can be re-installed as a whole.
+	 * overlap, and partition it once here: modem entries keep the zero
+	 * rule, modem_route_count holds the AP default rule, and
+	 * modem_route_count + 1 (if present) holds the WAN downlink rule.
 	 */
 	route_size = ipa->route_count * IPA_TABLE_ENTRY_SIZE(version);
 	route_virt = dma_alloc_coherent(dev, route_size, &route_addr,
 					GFP_KERNEL);
 	if (!route_virt) {
-		dma_free_coherent(dev, size, ipa->table_virt, ipa->table_addr);
-		ipa->table_addr = 0;
-		ipa->table_virt = NULL;
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto err_free_table;
 	}
-	for (i = 0; i < ipa->route_count; i++)
-		((__le32 *)route_virt)[i] = cpu_to_le32((u32)addr);
 
 	rule_virt = dma_alloc_coherent(dev, IPA_AP_RULE_SIZE, &rule_addr,
 				       GFP_KERNEL);
 	if (!rule_virt) {
-		dma_free_coherent(dev, route_size, route_virt, route_addr);
-		dma_free_coherent(dev, size, ipa->table_virt, ipa->table_addr);
-		ipa->table_addr = 0;
-		ipa->table_virt = NULL;
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto err_free_route;
 	}
 
 	/* Route rule: match-all, destination modem LAN RX pipe (Q6_LAN_CONS,
@@ -1659,11 +1494,30 @@ int ipa_table_init(struct ipa *ipa)
 	((__le32 *)rule_virt)[3] = 0;			/* value */
 	((__le32 *)rule_virt)[4] = 0;			/* rule terminator */
 
-	ipa->route_table_addr = route_addr;
-	ipa->route_table_virt = route_virt;
-	ipa->route_table_size = route_size;
-	ipa->ap_route_rule_addr = rule_addr;
-	ipa->ap_route_rule_virt = rule_virt;
+	if (ipa->modem_route_count + 1 < ipa->route_count &&
+	    ipa->name_map[IPA_ENDPOINT_AP_MODEM_RX]) {
+		u32 rx_id = ipa->name_map[IPA_ENDPOINT_AP_MODEM_RX]->endpoint_id;
+		u8 *ptr;
+
+		wan_route_virt = dma_alloc_coherent(dev, IPA_V2_ROUTE_RULE_SIZE,
+						    &wan_route_addr,
+						    GFP_KERNEL);
+		if (!wan_route_virt) {
+			ret = -ENOMEM;
+			goto err_free_ap_rule;
+		}
+		memset(wan_route_virt, 0, IPA_V2_ROUTE_RULE_SIZE);
+		ptr = ipa_rt_rule_write_match_all(wan_route_virt, rx_id);
+		put_unaligned_le32(0, ptr);
+	}
+
+	for (i = 0; i < ipa->route_count; i++)
+		((__le32 *)route_virt)[i] = cpu_to_le32((u32)addr);
+	((__le32 *)route_virt)[ipa->modem_route_count] =
+		cpu_to_le32((u32)rule_addr);
+	if (wan_route_virt)
+		((__le32 *)route_virt)[ipa->modem_route_count + 1] =
+			cpu_to_le32((u32)wan_route_addr);
 
 	/* AP filter rule: default match-all, pass to routing, route to the
 	 * AP's share of the route table.
@@ -1671,12 +1525,8 @@ int ipa_table_init(struct ipa *ipa)
 	filter_rule_virt = dma_alloc_coherent(dev, IPA_AP_FILTER_RULE_SIZE,
 					      &filter_rule_addr, GFP_KERNEL);
 	if (!filter_rule_virt) {
-		dma_free_coherent(dev, IPA_AP_RULE_SIZE, rule_virt, rule_addr);
-		dma_free_coherent(dev, route_size, route_virt, route_addr);
-		dma_free_coherent(dev, size, ipa->table_virt, ipa->table_addr);
-		ipa->table_addr = 0;
-		ipa->table_virt = NULL;
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto err_free_wan_rule;
 	}
 	/* Match-all IPv4 filter rule using meq32 at offset 12 with a zero
 	 * mask/value pair, then pass to routing with the AP route table.
@@ -1693,14 +1543,8 @@ int ipa_table_init(struct ipa *ipa)
 	filter_virt = dma_alloc_coherent(dev, filter_size, &filter_addr,
 					 GFP_KERNEL);
 	if (!filter_virt) {
-		dma_free_coherent(dev, IPA_AP_FILTER_RULE_SIZE, filter_rule_virt,
-				  filter_rule_addr);
-		dma_free_coherent(dev, IPA_AP_RULE_SIZE, rule_virt, rule_addr);
-		dma_free_coherent(dev, route_size, route_virt, route_addr);
-		dma_free_coherent(dev, size, ipa->table_virt, ipa->table_addr);
-		ipa->table_addr = 0;
-		ipa->table_virt = NULL;
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto err_free_filter_rule;
 	}
 	val = (u32)ipa_table_filter_bitmap(ipa);
 	((__le32 *)filter_virt)[0] = cpu_to_le32(val);
@@ -1721,37 +1565,54 @@ int ipa_table_init(struct ipa *ipa)
 			cpu_to_le32((u32)filter_rule_addr);
 	}
 
-	ipa->filter_table_addr = filter_addr;
-	ipa->filter_table_virt = filter_virt;
-	ipa->filter_table_size = filter_size;
-
-	/* The v4 and v6 filter tables have different rules for the modem's
-	 * TX pipe, so keep a separate copy for IPv6.
+	/* The v4 and v6 filter tables may carry different uplink rules,
+	 * so keep a separate copy for IPv6.
 	 */
 	filter_virt_v6 = dma_alloc_coherent(dev, filter_size,
 					    &filter_addr_v6, GFP_KERNEL);
 	if (!filter_virt_v6) {
-		dma_free_coherent(dev, filter_size, filter_virt,
-				  ipa->filter_table_addr);
-		dma_free_coherent(dev, IPA_AP_FILTER_RULE_SIZE, filter_rule_virt,
-				  filter_rule_addr);
-		dma_free_coherent(dev, IPA_AP_RULE_SIZE, rule_virt, rule_addr);
-		dma_free_coherent(dev, route_size, route_virt, route_addr);
-		dma_free_coherent(dev, size, ipa->table_virt, ipa->table_addr);
-		ipa->table_addr = 0;
-		ipa->table_virt = NULL;
-		ipa->filter_table_virt = NULL;
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto err_free_filter;
 	}
 	memcpy(filter_virt_v6, filter_virt, filter_size);
+
+	ipa->route_table_addr = route_addr;
+	ipa->route_table_virt = route_virt;
+	ipa->route_table_size = route_size;
+	ipa->ap_route_rule_addr = rule_addr;
+	ipa->ap_route_rule_virt = rule_virt;
+	ipa->wan_route_rule_addr = wan_route_addr;
+	ipa->wan_route_rule_virt = wan_route_virt;
+	ipa->filter_table_addr = filter_addr;
+	ipa->filter_table_virt = filter_virt;
+	ipa->filter_table_size = filter_size;
 	ipa->filter_table_addr_v6 = filter_addr_v6;
 	ipa->filter_table_virt_v6 = filter_virt_v6;
 	ipa->filter_table_size_v6 = filter_size;
-
 	ipa->ap_filter_rule_addr = filter_rule_addr;
 	ipa->ap_filter_rule_virt = filter_rule_virt;
 
 	return 0;
+
+err_free_filter:
+	dma_free_coherent(dev, filter_size, filter_virt, filter_addr);
+err_free_filter_rule:
+	dma_free_coherent(dev, IPA_AP_FILTER_RULE_SIZE, filter_rule_virt,
+			  filter_rule_addr);
+err_free_wan_rule:
+	if (wan_route_virt)
+		dma_free_coherent(dev, IPA_V2_ROUTE_RULE_SIZE, wan_route_virt,
+				  wan_route_addr);
+err_free_ap_rule:
+	dma_free_coherent(dev, IPA_AP_RULE_SIZE, rule_virt, rule_addr);
+err_free_route:
+	dma_free_coherent(dev, route_size, route_virt, route_addr);
+err_free_table:
+	dma_free_coherent(dev, size, ipa->table_virt, ipa->table_addr);
+	ipa->table_addr = 0;
+	ipa->table_virt = NULL;
+
+	return ret;
 }
 
 void ipa_table_exit(struct ipa *ipa)
@@ -1760,7 +1621,6 @@ void ipa_table_exit(struct ipa *ipa)
 	u32 count = max_t(u32, ipa->filter_count, ipa->route_count);
 	struct device *dev = ipa->dev;
 	size_t size;
-	u32 i;
 
 	size = IPA_ZERO_RULE_SIZE(ipa->version) +
 	       (1 + count) * IPA_TABLE_ENTRY_SIZE(ipa->version);
@@ -1788,16 +1648,7 @@ void ipa_table_exit(struct ipa *ipa)
 		ipa->filter_table_addr_v6 = 0;
 		ipa->filter_table_size_v6 = 0;
 	}
-	for (i = 0; i < ARRAY_SIZE(ipa->modem_flt_rule_virt); i++) {
-		if (!ipa->modem_flt_rule_virt[i])
-			continue;
-		dma_free_coherent(dev, ipa->modem_flt_rule_size[i],
-				  ipa->modem_flt_rule_virt[i],
-				  ipa->modem_flt_rule_addr[i]);
-		ipa->modem_flt_rule_virt[i] = NULL;
-		ipa->modem_flt_rule_addr[i] = 0;
-		ipa->modem_flt_rule_size[i] = 0;
-	}
+	ipa_v2_modem_flt_rules_free(ipa);
 	if (ipa->wan_route_rule_virt) {
 		dma_free_coherent(dev, IPA_V2_ROUTE_RULE_SIZE,
 				  ipa->wan_route_rule_virt,
@@ -1805,15 +1656,6 @@ void ipa_table_exit(struct ipa *ipa)
 		ipa->wan_route_rule_virt = NULL;
 		ipa->wan_route_rule_addr = 0;
 	}
-	/* Skip freeing a buffer shared with system_hdr_virt
-	 * (owned by ipa_mem_deconfig()). */
-	if (ipa->hdr_table_virt && ipa->hdr_table_virt != ipa->system_hdr_virt) {
-		dma_free_coherent(dev, ipa->hdr_table_size,
-				  ipa->hdr_table_virt, ipa->hdr_table_addr);
-	}
-	ipa->hdr_table_virt = NULL;
-	ipa->hdr_table_addr = 0;
-	ipa->hdr_table_size = 0;
 	if (ipa->ap_route_rule_virt) {
 		dma_free_coherent(dev, IPA_AP_RULE_SIZE,
 				  ipa->ap_route_rule_virt,

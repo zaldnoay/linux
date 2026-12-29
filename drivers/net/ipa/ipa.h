@@ -51,10 +51,6 @@ struct ipa_smp2p;
  *				downlink traffic to the AP WAN pipe
  * @wan_route_rule_virt:	Virtual address of the route rule that delivers
  *				downlink traffic to the AP WAN pipe
- * @hdr_table_virt:	Virtual address of the QMAP header template table
- * @hdr_table_addr:	DMA address of the QMAP header template table
- * @hdr_table_size:	Size (bytes) of the QMAP header template table
- * @hdr_table_armed:	True once the header table has been armed in hardware
  * @route_table_addr:	DMA address of IPA v2.x route table content
  * @route_table_virt:	Virtual address of IPA v2.x route table content
  * @route_table_size:	Size (bytes) of IPA v2.x route table content
@@ -132,18 +128,6 @@ struct ipa {
 	size_t modem_flt_rule_size[2];
 	dma_addr_t wan_route_rule_addr;
 	void *wan_route_rule_virt;
-	/* QMAP header template table used by the WAN route (IPA v2.x);
-	 * armed during filter rule installation.
-	 */
-	void *hdr_table_virt;
-	dma_addr_t hdr_table_addr;
-	size_t hdr_table_size;
-	/* True once the header table has been armed in hardware.  A
-	 * commit failure leaves it allocated but unarmed, so a later
-	 * installation re-issues the command with the same buffer (which
-	 * must not be freed: hardware may reference it).
-	 */
-	bool hdr_table_armed;
 	dma_addr_t route_table_addr;
 	void *route_table_virt;
 	size_t route_table_size;
