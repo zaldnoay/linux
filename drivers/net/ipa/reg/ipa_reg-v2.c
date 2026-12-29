@@ -141,6 +141,13 @@ static const u32 reg_endp_init_aggr_fmask[] = {
 
 REG_STRIDE_FIELDS(ENDP_INIT_AGGR, endp_init_aggr, 0x00000320, 0x0004);
 
+static const u32 reg_endp_init_route_fmask[] = {
+	[ROUTE_TABLE_INDEX]				= GENMASK(4, 0),
+						/* Bits 5-31 reserved */
+};
+
+REG_STRIDE_FIELDS(ENDP_INIT_ROUTE, endp_init_route, 0x00000370, 0x0004);
+
 static const u32 reg_endp_init_hol_block_en_fmask[] = {
 	[HOL_BLOCK_EN]					= BIT(0),
 						/* Bits 1-31 reserved */
@@ -215,6 +222,7 @@ static const struct reg *reg_array[] = {
 	[ENDP_INIT_HDR_METADATA_MASK]	= &reg_endp_init_hdr_metadata_mask,
 	[ENDP_INIT_MODE]		= &reg_endp_init_mode,
 	[ENDP_INIT_AGGR]		= &reg_endp_init_aggr,
+	[ENDP_INIT_ROUTE]		= &reg_endp_init_route,
 	[ENDP_INIT_HOL_BLOCK_EN]	= &reg_endp_init_hol_block_en,
 	[ENDP_INIT_HOL_BLOCK_TIMER]	= &reg_endp_init_hol_block_timer,
 	[ENDP_INIT_DEAGGR]		= &reg_endp_init_deaggr,

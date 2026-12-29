@@ -17,6 +17,7 @@ static bool ipa_reg_id_valid(struct ipa *ipa, enum ipa_reg_id reg_id)
 
 	switch (reg_id) {
 	case COMP_SW_RESET:
+	case ENDP_INIT_ROUTE:
 		return version <= IPA_VERSION_2_6L;
 
 	/* The vendor register header lists this under 2.6/2.6L only */

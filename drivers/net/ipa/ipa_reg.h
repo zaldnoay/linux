@@ -90,6 +90,7 @@ enum ipa_reg_id {
 	ENDP_INIT_HDR_METADATA_MASK,	/* RX only */
 	ENDP_INIT_MODE,			/* TX only */
 	ENDP_INIT_AGGR,
+	ENDP_INIT_ROUTE,		/* IPA v2.x */
 	ENDP_INIT_HOL_BLOCK_EN,		/* RX only */
 	ENDP_INIT_HOL_BLOCK_TIMER,	/* RX only */
 	ENDP_INIT_DEAGGR,		/* TX only */
@@ -432,6 +433,11 @@ enum ipa_aggr_type {
 	IPA_GENERIC				= 0x4,
 	IPA_COALESCE				= 0x5,
 	IPA_QCMAP				= 0x6,
+};
+
+/* ENDP_INIT_ROUTE register (IPA v2.x) */
+enum ipa_reg_endp_init_route_field_id {
+	ROUTE_TABLE_INDEX,
 };
 
 /* ENDP_INIT_HOL_BLOCK_EN register */
